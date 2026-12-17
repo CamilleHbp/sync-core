@@ -391,3 +391,18 @@ func (c *Client) fetchAncestors(ctx context.Context, e *Engine, ids []string, de
 	}
 	return nil
 }
+
+// Post keeps app operations on the paired server. Callers must select the route,
+// not accept a URL or endpoint from imported data.
+func (c *Client) Post(ctx context.Context, route string, in, out any) error {
+	if route == "" || strings.ContainsAny(route, ".?#%\\") || strings.HasPrefix(route, "/") {
+		return NewError("invalid_request", nil)
+	}
+	c.mu.Lock()
+	origin, token := c.state.Origin, c.state.Token
+	c.mu.Unlock()
+	if token == "" {
+		return NewError("sign_in_required", nil)
+	}
+	return c.request(ctx, origin, token, route, in, out)
+}

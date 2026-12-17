@@ -29,7 +29,16 @@ type activation struct {
 	Provision       Provision `json:"provision"`
 	LegacyWorkspace string    `json:"legacyWorkspace"`
 }
+
+// Options selects gateway features without changing the existing replica format.
+type Options struct {
+	// RequireCheckpoint verifies a durable digest even over HTTPS.
+	RequireCheckpoint bool
+	// NoEvents is for gateways with no streaming endpoint.
+	NoEvents bool
+}
 type Client struct {
+	options        Options
 	checking       sync.Mutex
 	health         *core.SyncTracker
 	upgradeChecked bool
@@ -46,12 +55,15 @@ type Client struct {
 }
 
 func New(directory string, config core.Config) (*Client, error) {
+	return NewWithOptions(directory, config, Options{})
+}
+func NewWithOptions(directory string, config core.Config, options Options) (*Client, error) {
 	legacy, err := core.NewClient(directory, config)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Client{health: core.NewSyncTracker(filepath.Join(directory, "sync-health.json")), legacy: legacy, config: config, directory: directory, events: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	c := &Client{options: options, health: core.NewSyncTracker(filepath.Join(directory, "sync-health.json")), legacy: legacy, config: config, directory: directory, events: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
 	data, err := os.ReadFile(filepath.Join(directory, "native-active.json"))
 	if err == nil {
 		var saved activation
@@ -103,7 +115,9 @@ func (c *Client) startWatch() {
 				}
 			}
 		}
-		_ = c.legacy.WatchUpdates(ctx, c.signal)
+		if !c.options.NoEvents {
+			_ = c.legacy.WatchUpdates(ctx, c.signal)
+		}
 	}()
 }
 func (c *Client) openNative(ctx context.Context, p Provision) error {
@@ -308,15 +322,25 @@ func (c *Client) check(ctx context.Context, reconnect bool) error {
 	native = c.native != nil
 	c.mu.RUnlock()
 	confirmed, supported := view.Pending == 0, true
-	if err == nil && native {
+	if err == nil && (native || c.options.RequireCheckpoint) {
 		var checkpoint core.CheckpointResponse
 		checkpoint, supported, err = c.legacy.Checkpoint(ctx)
 		// Read again after HTTP: intervening remote updates invalidate the proof.
 		if err == nil {
 			view, err = c.View()
 		}
-		confirmed = supported && err == nil && checkpoint.Digest == core.RecordsDigest(view.Records)
+		confirmed = supported && err == nil && (native || view.Pending == 0) && checkpoint.Digest == core.RecordsDigest(view.Records)
 	}
 	c.health.Complete(view, generation, confirmed, supported, err)
 	return err
+}
+
+// Post sends application requests through the pinned session without exposing its token.
+func (c *Client) Post(ctx context.Context, route string, in, out any) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return errors.New("client closed")
+	}
+	return c.legacy.Post(ctx, route, in, out)
 }
