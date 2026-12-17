@@ -297,6 +297,24 @@ func (c *Client) Sync(ctx context.Context) error {
 			c.state = next
 			continue
 		}
+		// A stalled peer must not turn a single check into 1,000 identical
+		// uploads or discard the unacknowledged outbox. Recovery requests above
+		// are allowed to reset the cursor.
+		if response.Cursor < request.Cursor || (response.More && response.Cursor == request.Cursor) {
+			return NewError("invalid_response", nil)
+		}
+		if len(ids) != 0 && len(response.Ack) == 0 && response.Cursor == request.Cursor {
+			return NewError("sync_incomplete", nil)
+		}
+		// Check the durable queue again: Apply can commit while HTTP is in flight.
+		if len(ids) == 0 && len(response.Ack) == 0 && !response.More &&
+			response.Cursor == request.Cursor && response.Packet.RootID == c.engine.Store.RootID &&
+			len(response.Packet.Changes) == 0 && len(response.Packet.Heads) == 0 {
+			if c.db.PendingCount() == 0 {
+				return nil
+			}
+			continue
+		}
 		engine, err := c.engine.Clone()
 		if err != nil {
 			return err

@@ -30,19 +30,19 @@ type activation struct {
 	LegacyWorkspace string    `json:"legacyWorkspace"`
 }
 type Client struct {
-	checking         sync.Mutex
-	health           *core.SyncTracker
-	upgradeAttempted bool
-	mu               sync.RWMutex
-	legacy           *core.Client
-	native           *privateclient.Client
-	config           core.Config
-	directory        string
-	events           chan struct{}
-	ctx              context.Context
-	cancel           context.CancelFunc
-	watchCancel      context.CancelFunc
-	closed           bool
+	checking       sync.Mutex
+	health         *core.SyncTracker
+	upgradeChecked bool
+	mu             sync.RWMutex
+	legacy         *core.Client
+	native         *privateclient.Client
+	config         core.Config
+	directory      string
+	events         chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	watchCancel    context.CancelFunc
+	closed         bool
 }
 
 func New(directory string, config core.Config) (*Client, error) {
@@ -146,20 +146,24 @@ func (c *Client) Connect(ctx context.Context, origin, code string) error {
 	}
 	c.startWatch()
 	c.signal()
+	c.upgradeChecked = false
 	return c.upgrade(ctx)
 }
 
-// upgrade is attempted on pairing and once per process startup, never periodically. It fails closed:
+// Cache only conclusive capability checks. A transient failure must be retried
+// on the next sync instead of silently bypassing verification until restart:
 // all old operations must be present before the durable activation marker.
 func (c *Client) upgrade(ctx context.Context) error {
 	var p Provision
 	if err := c.legacy.Provision(ctx, &p); err != nil {
 		if core.ErrorCode(err) == "not_found" {
+			c.upgradeChecked = true
 			return nil
 		}
 		return err
 	}
 	if p.NetworkID == "" {
+		c.upgradeChecked = true
 		return nil
 	}
 	if err := p.Workspace.Verify(c.config.Namespace, p.NetworkID, p.Owner); err != nil {
@@ -238,8 +242,7 @@ func (c *Client) Apply(ctx context.Context, ops []core.Operation) error {
 }
 func (c *Client) syncTransport(ctx context.Context) error {
 	c.mu.Lock()
-	if !c.closed && c.native == nil && !c.upgradeAttempted {
-		c.upgradeAttempted = true
+	if !c.closed && c.native == nil && !c.upgradeChecked {
 		if err := c.upgrade(ctx); err != nil {
 			c.mu.Unlock()
 			return err

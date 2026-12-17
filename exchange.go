@@ -15,6 +15,11 @@ func Exchange(engine *Engine, db *Database, request SyncRequest) (*Engine, SyncR
 		}
 		return engine, SyncResponse{Packet: packet, Cursor: request.Cursor, More: true}, nil
 	}
+	// Empty pulls are the common foreground check. There are no signatures
+	// or heads to merge and the caller already serializes this workspace.
+	if len(request.Packet.Changes) == 0 && len(request.Packet.Heads) == 0 && request.Packet.RootID == engine.Store.RootID {
+		return engine, engine.Page(request.Cursor), nil
+	}
 	next, err := engine.Clone()
 	if err != nil {
 		return fail(err)
